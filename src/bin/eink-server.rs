@@ -288,11 +288,26 @@ fn get_firefly_status(config: &Config) -> Option<FireflyStatus> {
         .header("Accept", "application/json")
         .send().ok()?.json().ok()?;
     let obj = json.as_object()?;
-    let paid = obj.iter().find(|(k, _)| k.starts_with("bills-paid-in-"))?.1;
-    let unpaid = obj.iter().find(|(k, _)| k.starts_with("bills-unpaid-in-"))?.1;
-    let bills_paid = paid["monetary_value"].as_str()?.parse::<f64>().ok()?;
-    let bills_unpaid = unpaid["monetary_value"].as_str()?.parse::<f64>().ok()?;
-    let currency_symbol = paid["currency_symbol"].as_str().unwrap_or("").to_string();
+    // Firefly only includes a "bills-paid-in-<currency>"/"bills-unpaid-in-<currency>"
+    // key when at least one bill in that state exists for the queried period — it
+    // doesn't report an explicit zero. A missing key means zero, not "no data";
+    // only bail out if neither key is present at all.
+    let paid = obj.iter().find(|(k, _)| k.starts_with("bills-paid-in-")).map(|(_, v)| v);
+    let unpaid = obj.iter().find(|(k, _)| k.starts_with("bills-unpaid-in-")).map(|(_, v)| v);
+    if paid.is_none() && unpaid.is_none() {
+        return None;
+    }
+    let parse_amount = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v["monetary_value"].as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .abs()
+    };
+    let bills_paid = parse_amount(paid);
+    let bills_unpaid = parse_amount(unpaid);
+    let currency_symbol = paid.or(unpaid)
+        .and_then(|v| v["currency_symbol"].as_str())
+        .unwrap_or("").to_string();
     Some(FireflyStatus { bills_paid, bills_unpaid, currency_symbol })
 }
 
@@ -721,12 +736,9 @@ fn format_uptime(secs: u64) -> String {
 }
 
 /// Shared blocking HTTP client builder — every widget/status check that
-/// talks HTTP (Nextcloud, CouchDB, ...) uses the same short timeout and
-/// accepts self-signed certs, since these are all local/home-server
-/// endpoints.
+/// talks HTTP (Nextcloud, CouchDB, ...) uses the same short timeout.
 fn http_client() -> Option<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
-        .danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(5))
         .build()
         .ok()
