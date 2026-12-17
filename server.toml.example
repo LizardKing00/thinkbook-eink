@@ -121,3 +121,25 @@
 #gramps_url = "https://gramps.example.com"
 #gramps_user = "admin"
 #gramps_password = "your-gramps-password"
+
+# ---------------------------------------------------------------------------
+# Backup status (eink-server only)
+# ---------------------------------------------------------------------------
+
+# Mount point of the Nextcloud AIO backup drive. Setting this adds a fifth
+# "// BACKUP" box to the stats row: age of the newest backup, whether the
+# drive is mounted and healthy, free space and the next scheduled run. Leave
+# unset and nothing runs and the row keeps its four boxes.
+# Drive state comes from /proc and sysfs. The last backup and the schedule
+# come from two non-secret files AIO keeps for its web UI, read via
+# `docker exec` (same Docker access as the "docker" widget). It never needs
+# the Borg password and never reads AIO's configuration.json.
+#backup_mount = "/mnt/backup"
+
+# AIO mastercontainer to read the last backup and the schedule from.
+# Default: "nextcloud-aio-mastercontainer"
+#backup_aio_container = "nextcloud-aio-mastercontainer"
+
+# Show a warning once the newest backup is older than this many hours.
+# Default: 26 (a daily backup plus some slack for how long a run takes)
+#backup_max_age_hours = 26

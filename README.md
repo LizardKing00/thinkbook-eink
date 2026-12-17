@@ -122,6 +122,7 @@ Shows a full-screen “server dashboard” with:
 - **Status bar (row 2)**: Active Nextcloud users (last 5 min / 1 hour / 24 hours), update alerts
 - **Update alerts**: Warning when Nextcloud app updates or a core update are available (shown with ⚠ symbol)
 - **Stats row**: RAM usage, root disk usage, CPU load, CPU temperature
+- **Backup box**: optional fifth box in the stats row for a Nextcloud AIO BorgBackup drive. It shows the age of the newest backup, whether the drive is mounted and healthy, free space and the next scheduled run. Only shown when `backup_mount` is set (see [Backup status](#backup-status))
 - **Graphs**: upload/download network history, on a shared scale
 - **Nextcloud detail panel**: PHP/database version, registered user count, file count, share breakdown, free space — pulled from the same serverinfo call used for active users, so it's free once you've already set up `nextcloud_token`
 - **Service widget panel**: optional, rotates every ~5 minutes through whichever services you enable in `enabled_widgets` (see [Configuration](#configuration)) — empty and invisible if you enable none
@@ -295,6 +296,16 @@ That's the recommended place for them; server.toml is readable by the
 #gramps_url = "https://gramps.example.com"
 #gramps_user = "admin"
 #gramps_password = "your-gramps-password"
+
+# Backup status box — eink-server only. Setting backup_mount turns it on
+# (a fifth box in the stats row); leave it unset and nothing runs.
+# See "Backup status" below for what it reads.
+#backup_mount = "/mnt/backup"
+# Nextcloud AIO mastercontainer to read the last backup and the schedule from.
+# Default: "nextcloud-aio-mastercontainer"
+#backup_aio_container = "nextcloud-aio-mastercontainer"
+# Warn once the newest backup is older than this. Default: 26
+#backup_max_age_hours = 26
 ```
 
 A commented-out example is included in `server.toml.example`.
@@ -344,6 +355,46 @@ The `secrets.env` file is entirely optional: if it doesn't exist, systemd
 just starts the service without it (note the leading `-` on
 `EnvironmentFile=-...` in `systemd/eink-server.service`), and everything
 falls back to whatever's in `server.toml`.
+
+### Backup status
+
+With `backup_mount` set, the stats row gets a `// BACKUP` box for a
+Nextcloud AIO setup that backs up to an external drive. It shows:
+
+- **Age of the newest backup** (`5H AGO`), `RUNNING` while a backup runs,
+  or `NONE YET` if no backup has finished
+- **Drive state**: `DRIVE MOUNTED`, `NOT MOUNTED`, `DRIVE DISCONNECTED`
+  (still mounted, but the USB device under it is gone), `DRIVE READ-ONLY`
+  (ext4 remounted itself read-only after an error) or `FS ERRORS: N` (ext4
+  has recorded errors since the last fsck)
+- **Free space** on the drive, or `LAST RUN FAILED (EXIT N)` if AIO's backup
+  container exited with an error
+- **Next run** in local time, or `NO DAILY SCHEDULE` if no daily backup time
+  has been set in AIO
+
+A warning triangle appears when the drive isn't mounted and healthy, the
+newest backup is older than `backup_max_age_hours`, the last run failed, no
+backup exists yet, or no daily schedule is set. The same cases are logged
+as `[backup] needs attention: ...` lines.
+
+**What it reads.** It doesn't need root, the Borg password or the LUKS key:
+
+- Mount and drive health come from `/proc/self/mountinfo` and sysfs, and
+  free space from `statvfs`. Any user can read these.
+- The last backup time and the schedule come from two files Nextcloud AIO
+  keeps for its own web UI: `backup_archives.list` (archive names and
+  timestamps) and `daily_backup_time` (an `HH:MM` value). They're read with
+  `docker exec --user www-data <mastercontainer> cat ...`, every 5 minutes
+  and right after a backup finishes. `docker ps` checks each minute
+  whether the backup container is running or failed.
+  AIO's `configuration.json`, `borg.config` and `backupsecret` are in the
+  same directory and do contain secrets. The dashboard never reads them.
+
+The Docker part needs the same access as the `docker` widget and
+`nextcloud_container`: the service user must be in the `docker` group.
+Membership in that group is equivalent to root. If Docker isn't
+reachable, the box still shows the drive state but shows `?` for the last
+backup and `AIO DATA UNAVAILABLE` for the schedule.
 
 ### Applying config changes
 

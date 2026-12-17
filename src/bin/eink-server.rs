@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use anyhow::Result;
-use chrono::{Datelike, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use image::{DynamicImage, GrayImage, Luma, imageops};
 use imageproc::drawing::{draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_circle_mut, draw_line_segment_mut, draw_text_mut, text_size};
 use imageproc::rect::Rect;
@@ -8,8 +8,9 @@ use rusttype::{Font, Scale};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sysinfo::{Components, Disks, Networks, System};
 use rust_it8951::{It8951, Mode};
 
@@ -51,6 +52,9 @@ struct Config {
     gramps_url: Option<String>,
     gramps_user: Option<String>,
     gramps_password: Option<String>,
+    backup_mount: Option<String>,
+    backup_aio_container: Option<String>,
+    backup_max_age_hours: Option<u64>,
 }
 
 impl Config {
@@ -697,7 +701,9 @@ fn scanlines(img: &mut GrayImage, config: &Config) {
 // ---------------------------------------------------------------------------
 
 fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 * 1024 {
+    if bytes >= 1024 * 1024 * 1024 * 1024 {
+        format!("{:.1}TB", bytes as f64 / (1024.0 * 1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 * 1024 {
         format!("{:.1}GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     } else if bytes >= 1024 * 1024 {
         format!("{:.0}MB", bytes as f64 / (1024.0 * 1024.0))
@@ -943,6 +949,418 @@ fn check_nextcloud_updates(container: &str) -> Option<(u64, bool)> {
 }
 
 // ---------------------------------------------------------------------------
+// Backup status (optional fifth stat box)
+// ---------------------------------------------------------------------------
+
+// Everything here is read without root and without the Borg passphrase:
+//   - mount state from /proc/self/mountinfo, device health from sysfs and
+//     free space via statvfs — world-readable kernel interfaces;
+//   - last backup and schedule from two small files Nextcloud AIO keeps for
+//     its own web UI (archive names + timestamps, and an HH:MM time), read
+//     with `docker exec` as www-data. That uses the same Docker access the
+//     "docker" widget and `nextcloud_container` already rely on. AIO's
+//     configuration.json, borg.config and backupsecret sit in the same
+//     directory and DO hold secrets — nothing here ever reads them.
+
+const AIO_MASTER_CONTAINER: &str = "nextcloud-aio-mastercontainer";
+const AIO_BORG_CONTAINER: &str = "nextcloud-aio-borgbackup";
+const AIO_DATA_DIR: &str = "/mnt/docker-aio-config/data";
+// A daily backup plus some slack for how long a run takes.
+const DEFAULT_BACKUP_MAX_AGE_HOURS: u64 = 26;
+// The archive list only changes once per backup and the schedule only when
+// it's edited in AIO, so they don't need a docker exec every minute.
+const BACKUP_AIO_REFRESH_TICKS: u32 = 5;
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DriveState {
+    Mounted,
+    NotMounted,
+    /// Still listed as mounted, but the USB device under it is gone — a
+    /// drive that dropped off the bus leaves its mapping and mount behind.
+    Disconnected,
+    /// ext4 remounted itself read-only after an error.
+    ReadOnly,
+    /// ext4 has recorded errors since the last fsck (e.g. an aborted journal).
+    FsErrors(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LastBackup {
+    At(DateTime<Utc>),
+    /// AIO lists no archive: no backup has completed yet.
+    Never,
+    /// Couldn't ask AIO (Docker unavailable, mastercontainer down, ...).
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Schedule {
+    /// AIO's daily backup time, which is entered and stored in UTC.
+    DailyUtc(NaiveTime),
+    /// No daily_backup_time file: AIO never starts a backup by itself.
+    NotSet,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BorgRun {
+    Idle,
+    Running,
+    /// The borgbackup container exited non-zero — the same signal AIO's own
+    /// UI uses for "last backup failed".
+    Failed(i32),
+}
+
+struct BackupStatus {
+    drive: DriveState,
+    free_bytes: Option<u64>,
+    last: LastBackup,
+    schedule: Schedule,
+    run: BorgRun,
+    max_age: chrono::Duration,
+}
+
+impl BackupStatus {
+    fn needs_attention(&self, now: DateTime<Utc>) -> bool {
+        self.drive != DriveState::Mounted
+            || matches!(self.run, BorgRun::Failed(_))
+            || matches!(self.schedule, Schedule::NotSet)
+            || match self.last {
+                LastBackup::At(t) => now - t > self.max_age,
+                LastBackup::Never => true,
+                LastBackup::Unknown => false,
+            }
+    }
+}
+
+/// `Command::output` with a deadline, so a wedged Docker daemon can't freeze
+/// the dashboard. Output is only read after the process exits, so this is
+/// for commands that print a few KB at most.
+fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Docker's own container-name rule. It also means a configured name can
+/// never start with "-" and be parsed as a flag to `docker exec`.
+fn is_valid_container_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+enum AioFile {
+    Content(String),
+    Missing,
+    Unavailable,
+}
+
+/// Reads one file from AIO's data directory. `name` is always one of the
+/// two hardcoded non-secret files, never user input.
+fn read_aio_file(container: &str, name: &str) -> AioFile {
+    let path = format!("{}/{}", AIO_DATA_DIR, name);
+    let out = output_with_timeout(
+        Command::new("docker").args(["exec", "--user", "www-data", container, "cat", &path]),
+        DOCKER_TIMEOUT,
+    );
+    match out {
+        Some(o) if o.status.success() => AioFile::Content(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Some(o) if String::from_utf8_lossy(&o.stderr).contains("No such file") => AioFile::Missing,
+        _ => AioFile::Unavailable,
+    }
+}
+
+/// AIO's backup_archives.list has one `{archive},{time}` line per Borg
+/// archive, time in UTC. Verified live: the line
+/// `20261217_221144-nextcloud-aio,2026-12-17 22:11:44` belongs to a backup
+/// whose repo files were written at 23:11 CET. Takes the newest time rather
+/// than trusting line order.
+fn parse_last_archive_time(list: &str) -> Option<DateTime<Utc>> {
+    list.lines()
+        .filter_map(|line| {
+            let (_, time) = line.rsplit_once(',')?;
+            NaiveDateTime::parse_from_str(time.trim(), "%Y-%m-%d %H:%M:%S").ok()
+        })
+        .max()
+        .map(|t| t.and_utc())
+}
+
+/// daily_backup_time's first line is the HH:MM (UTC) entered in AIO; any
+/// further lines are AIO's own option flags.
+fn parse_daily_backup_time(content: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(content.lines().next()?.trim(), "%H:%M").ok()
+}
+
+fn next_daily_run(at: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
+    let today = now.date_naive().and_time(at).and_utc();
+    if today > now { today } else { today + chrono::Duration::days(1) }
+}
+
+/// Parses `docker ps --format '{{.State}}\t{{.Status}}'` output for the
+/// borgbackup container, e.g. "exited\tExited (1) 2 hours ago". No output
+/// means the container doesn't exist, which is normal between runs.
+fn parse_borg_run(ps: &str) -> BorgRun {
+    let Some(line) = ps.lines().next() else { return BorgRun::Idle };
+    let (state, status) = line.split_once('\t').unwrap_or((line, ""));
+    match state.trim() {
+        "running" => BorgRun::Running,
+        "exited" => {
+            let code = status
+                .split_once("Exited (")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .and_then(|(code, _)| code.parse::<i32>().ok());
+            match code {
+                Some(c) if c != 0 => BorgRun::Failed(c),
+                _ => BorgRun::Idle,
+            }
+        }
+        _ => BorgRun::Idle,
+    }
+}
+
+fn get_borg_run() -> BorgRun {
+    let filter = format!("name=^{}$", AIO_BORG_CONTAINER);
+    output_with_timeout(
+        Command::new("docker").args(["ps", "-a", "--filter", &filter, "--format", "{{.State}}\t{{.Status}}"]),
+        DOCKER_TIMEOUT,
+    )
+    .filter(|o| o.status.success())
+    .map(|o| parse_borg_run(&String::from_utf8_lossy(&o.stdout)))
+    .unwrap_or(BorgRun::Idle)
+}
+
+/// mountinfo writes space, tab, newline and backslash in paths as octal
+/// escapes, so the configured path is escaped the same way to compare.
+fn escape_mount_path(path: &str) -> String {
+    path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
+}
+
+struct MountEntry {
+    /// "major:minor" of the mounted device.
+    dev: String,
+    read_only: bool,
+}
+
+/// Finds `mount_point` in /proc/self/mountinfo text. The last match wins,
+/// since a later mount over the same path hides the earlier ones.
+fn find_mount(mountinfo: &str, mount_point: &str) -> Option<MountEntry> {
+    let wanted = escape_mount_path(mount_point);
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            if fields.len() < 7 || fields[4] != wanted {
+                return None;
+            }
+            let is_ro = |opts: &str| opts.split(',').any(|o| o == "ro");
+            // Per-mount options are field 6. The superblock's options, where
+            // an ext4 errors=remount-ro shows up, are the last field, after
+            // the variable-length optional fields and a lone "-".
+            let sep = 6 + fields[6..].iter().position(|f| *f == "-")?;
+            let super_ro = fields.get(sep + 3).map_or(false, |o| is_ro(o));
+            Some(MountEntry { dev: fields[2].to_string(), read_only: is_ro(fields[5]) || super_ro })
+        })
+        .last()
+}
+
+/// A dm-crypt mapping lists the partition it sits on under `slaves/`. When
+/// the USB drive drops off the bus that entry stops resolving, while the
+/// mapping and the mount stay behind — a mount-table check alone would
+/// still say "mounted". Plain (non-dm) devices just need to still exist.
+fn backing_device_present(sys_dev: &Path) -> bool {
+    if !sys_dev.join("dm").exists() {
+        return sys_dev.exists();
+    }
+    match fs::read_dir(sys_dev.join("slaves")) {
+        Ok(entries) => {
+            let slaves: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            !slaves.is_empty() && slaves.iter().all(|s| s.exists())
+        }
+        Err(_) => false,
+    }
+}
+
+fn get_drive_state(mount_point: &str) -> DriveState {
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else { return DriveState::NotMounted };
+    let Some(mount) = find_mount(&mountinfo, mount_point) else { return DriveState::NotMounted };
+    // Links to the device's sysfs dir, e.g. .../block/dm-2 for nc-backup.
+    let Ok(sys_dev) = fs::canonicalize(format!("/sys/dev/block/{}", mount.dev)) else {
+        return DriveState::Disconnected;
+    };
+    if !backing_device_present(&sys_dev) {
+        return DriveState::Disconnected;
+    }
+    if mount.read_only {
+        return DriveState::ReadOnly;
+    }
+    // ext4 keeps an error counter per filesystem (cleared by fsck); other
+    // filesystems simply don't have this file.
+    let errors = sys_dev
+        .file_name()
+        .and_then(|name| fs::read_to_string(Path::new("/sys/fs/ext4").join(name).join("errors_count")).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if errors > 0 { DriveState::FsErrors(errors) } else { DriveState::Mounted }
+}
+
+fn get_free_bytes(mount_point: &str) -> Option<u64> {
+    Disks::new_with_refreshed_list()
+        .iter()
+        .find(|d| d.mount_point() == Path::new(mount_point))
+        .map(|d| d.available_space())
+}
+
+/// Polls the backup drive every tick, and AIO's backup files every few ticks
+/// (or right after a backup run finishes), keeping the last AIO answer.
+struct BackupMonitor {
+    mount_point: String,
+    aio_container: Option<String>,
+    max_age: chrono::Duration,
+    aio_refresh_in: u32,
+    last: LastBackup,
+    schedule: Schedule,
+    run: BorgRun,
+}
+
+impl BackupMonitor {
+    /// None unless `backup_mount` is set — without it nothing here runs and
+    /// the stats row keeps its original four boxes.
+    fn from_config(config: &Config) -> Option<Self> {
+        let mount = config.backup_mount.as_deref()?.trim();
+        if mount.is_empty() {
+            return None;
+        }
+        let mount_point = if mount.len() > 1 { mount.trim_end_matches('/') } else { mount }.to_string();
+        let name = config.backup_aio_container.as_deref().unwrap_or(AIO_MASTER_CONTAINER);
+        let aio_container = if is_valid_container_name(name) {
+            Some(name.to_string())
+        } else {
+            eprintln!("WARNING: backup_aio_container {:?} is not a valid container name — last backup/schedule will show as unknown", name);
+            None
+        };
+        let hours = config.backup_max_age_hours.unwrap_or(DEFAULT_BACKUP_MAX_AGE_HOURS);
+        Some(BackupMonitor {
+            mount_point,
+            aio_container,
+            max_age: chrono::Duration::hours(hours as i64),
+            aio_refresh_in: 0,
+            last: LastBackup::Unknown,
+            schedule: Schedule::Unknown,
+            run: BorgRun::Idle,
+        })
+    }
+
+    fn poll(&mut self) -> BackupStatus {
+        let drive = get_drive_state(&self.mount_point);
+        let free_bytes = match drive {
+            DriveState::NotMounted | DriveState::Disconnected => None,
+            _ => get_free_bytes(&self.mount_point),
+        };
+        if let Some(container) = &self.aio_container {
+            let run = get_borg_run();
+            // Re-read right after a run ends so the new archive shows up now.
+            let just_finished = self.run == BorgRun::Running && run != BorgRun::Running;
+            self.run = run;
+            if self.aio_refresh_in == 0 || just_finished {
+                self.last = match read_aio_file(container, "backup_archives.list") {
+                    AioFile::Content(s) if s.trim().is_empty() => LastBackup::Never,
+                    AioFile::Content(s) => parse_last_archive_time(&s).map_or(LastBackup::Unknown, LastBackup::At),
+                    AioFile::Missing => LastBackup::Never,
+                    AioFile::Unavailable => LastBackup::Unknown,
+                };
+                self.schedule = match read_aio_file(container, "daily_backup_time") {
+                    AioFile::Content(s) => parse_daily_backup_time(&s).map_or(Schedule::Unknown, Schedule::DailyUtc),
+                    AioFile::Missing => Schedule::NotSet,
+                    AioFile::Unavailable => Schedule::Unknown,
+                };
+                // Retry next tick instead of showing "unknown" for minutes.
+                self.aio_refresh_in = if matches!(self.last, LastBackup::Unknown) { 0 } else { BACKUP_AIO_REFRESH_TICKS - 1 };
+            } else {
+                self.aio_refresh_in -= 1;
+            }
+        }
+        BackupStatus { drive, free_bytes, last: self.last, schedule: self.schedule, run: self.run, max_age: self.max_age }
+    }
+}
+
+/// Compact age for the backup headline: 45M, 5H, 3D.
+fn format_age(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 3600 {
+        format!("{}M", secs / 60)
+    } else if secs < 48 * 3600 {
+        format!("{}H", secs / 3600)
+    } else {
+        format!("{}D", secs / 86400)
+    }
+}
+
+fn draw_backup_box(img: &mut GrayImage, fb: &Font, fr: &Font, b: &BackupStatus, x: i32, y: i32, w: i32, h: i32, arm: i32, p: &Palette) {
+    let now = Utc::now();
+    corner_box(img, x, y, w, h, arm, p.mid);
+    txt(img, fr, "// BACKUP", x + arm + 6, y + 8, 24.0, p.dim);
+    if b.needs_attention(now) {
+        draw_warn_triangle(img, x + w - arm - 32, y + 8, p.bright);
+    }
+    let cx = x + w / 2;
+    let max_w = w - 20;
+
+    // Headline: how old the newest archive is.
+    let (age, age_color) = match (b.run, b.last) {
+        (BorgRun::Running, _) => ("RUNNING".to_string(), p.bright),
+        (_, LastBackup::At(t)) => (format!("{} AGO", format_age((now - t).num_seconds())), p.bright),
+        (_, LastBackup::Never) => ("NONE YET".to_string(), p.bright),
+        (_, LastBackup::Unknown) => ("?".to_string(), p.dim),
+    };
+    txt_c(img, fb, &clip_text(fb, &age, 62.0, max_w), cx, y + 40, 62.0, age_color);
+
+    let (drive, drive_color) = match b.drive {
+        DriveState::Mounted => ("DRIVE MOUNTED".to_string(), p.mid),
+        DriveState::NotMounted => ("NOT MOUNTED".to_string(), p.bright),
+        DriveState::Disconnected => ("DRIVE DISCONNECTED".to_string(), p.bright),
+        DriveState::ReadOnly => ("DRIVE READ-ONLY".to_string(), p.bright),
+        DriveState::FsErrors(n) => (format!("FS ERRORS: {}", n), p.bright),
+    };
+    txt_c(img, fr, &clip_text(fr, &drive, 28.0, max_w), cx, y + 114, 28.0, drive_color);
+
+    let detail = match (b.run, b.free_bytes) {
+        (BorgRun::Failed(code), _) => Some((format!("LAST RUN FAILED (EXIT {})", code), p.bright)),
+        (_, Some(free)) => Some((format!("{} FREE", format_bytes(free)), p.dim)),
+        _ => None,
+    };
+    if let Some((text, color)) = detail {
+        txt_c(img, fr, &clip_text(fr, &text, 22.0, max_w), cx, y + 148, 22.0, color);
+    }
+
+    let (schedule, schedule_color) = match b.schedule {
+        Schedule::DailyUtc(t) => (
+            format!("NEXT RUN {}", next_daily_run(t, now).with_timezone(&Local).format("%H:%M")),
+            p.dim,
+        ),
+        Schedule::NotSet => ("NO DAILY SCHEDULE".to_string(), p.bright),
+        Schedule::Unknown => ("AIO DATA UNAVAILABLE".to_string(), p.dim),
+    };
+    txt_c(img, fr, &clip_text(fr, &schedule, 22.0, max_w), cx, y + 176, 22.0, schedule_color);
+}
+
+// ---------------------------------------------------------------------------
 // Render
 // ---------------------------------------------------------------------------
 
@@ -959,6 +1377,7 @@ fn render(
     nc_url: &str,
     info: &ServerInfo,
     widget: &WidgetPanelState,
+    backup: Option<&BackupStatus>,
     config: &Config,
 ) -> GrayImage {
     let p = Palette::from_config(config);
@@ -1013,8 +1432,11 @@ fn render(
     }
     hline(&mut img, MARGIN, W as i32 - MARGIN, 182, p.dim);
 
-    // Row 1: stat boxes
-    let col_w = (W as i32 - 2 * MARGIN - 3 * 20) / 4;
+    // Row 1: stat boxes — a fifth one for backups when backup_mount is set,
+    // so setups without it keep the original four-box layout.
+    let ncols: i32 = if backup.is_some() { 5 } else { 4 };
+    let col_w = (W as i32 - 2 * MARGIN - (ncols - 1) * 20) / ncols;
+    let col_x = |i: i32| MARGIN + i * (col_w + 20);
     let arm = 18;
     let r1y = 198;
     let r1h = 198;
@@ -1022,7 +1444,7 @@ fn render(
     // RAM
     let ram_used = sys.used_memory();
     let ram_total = sys.total_memory();
-    let bx = MARGIN;
+    let bx = col_x(0);
     corner_box(&mut img, bx, r1y, col_w, r1h, arm, p.mid);
     txt(&mut img, fr, "// RAM", bx + arm + 6, r1y + 8, 24.0, p.dim);
     txt_c(&mut img, fb, &format_bytes(ram_used), bx + col_w / 2, r1y + 40, 62.0, p.bright);
@@ -1036,7 +1458,7 @@ fn render(
         .find(|d| d.mount_point().to_str() == Some("/"))
         .map(|d| (d.total_space() - d.available_space(), d.total_space()))
         .unwrap_or((0, 1));
-    let bx = MARGIN + col_w + 20;
+    let bx = col_x(1);
     corner_box(&mut img, bx, r1y, col_w, r1h, arm, p.mid);
     txt(&mut img, fr, "// DISK", bx + arm + 6, r1y + 8, 24.0, p.dim);
     txt_c(&mut img, fb, &format_bytes(disk_used), bx + col_w / 2, r1y + 40, 62.0, p.bright);
@@ -1045,7 +1467,7 @@ fn render(
     txt_c(&mut img, fr, &format!("{:.0}% USED", disk_frac * 100.0), bx + col_w / 2, r1y + 176, 22.0, p.dim);
 
     // CPU
-    let bx = MARGIN + 2 * (col_w + 20);
+    let bx = col_x(2);
     corner_box(&mut img, bx, r1y, col_w, r1h, arm, p.mid);
     txt(&mut img, fr, "// CPU", bx + arm + 6, r1y + 8, 24.0, p.dim);
     let cpu_usage = sys.global_cpu_info().cpu_usage();
@@ -1053,11 +1475,16 @@ fn render(
     txt_c(&mut img, fr, "LOAD", bx + col_w / 2, r1y + 176, 22.0, p.dim);
 
     // TEMP
-    let bx = MARGIN + 3 * (col_w + 20);
+    let bx = col_x(3);
     corner_box(&mut img, bx, r1y, col_w, r1h, arm, p.mid);
     txt(&mut img, fr, "// TEMP", bx + arm + 6, r1y + 8, 24.0, p.dim);
     txt_c(&mut img, fb, &format!("{:.0}°C", cpu_temp), bx + col_w / 2, r1y + 40, 80.0, p.bright);
     txt_c(&mut img, fr, "CPU TEMP", bx + col_w / 2, r1y + 130, 28.0, p.mid);
+
+    // BACKUP
+    if let Some(b) = backup {
+        draw_backup_box(&mut img, fb, fr, b, col_x(4), r1y, col_w, r1h, arm, &p);
+    }
 
     // Divider
     let r2y = r1y + r1h + 28;
@@ -1314,6 +1741,14 @@ fn main() -> Result<()> {
     // occ update:check calls out to the Nextcloud app store for every
     // installed app — too expensive to run every render (~once/minute).
     const UPDATE_CHECK_INTERVAL_TICKS: u32 = 60; // ~once an hour
+    let mut backup_monitor = BackupMonitor::from_config(&config);
+    if let Some(m) = &backup_monitor {
+        eprintln!(
+            "Backup monitor: mount={} aio_container={}",
+            m.mount_point,
+            m.aio_container.as_deref().unwrap_or("-")
+        );
+    }
 
     loop {
         sys.refresh_all();
@@ -1366,6 +1801,16 @@ fn main() -> Result<()> {
         };
         widget_tick = widget_tick.wrapping_add(1);
 
+        let backup = backup_monitor.as_mut().map(|m| m.poll());
+        if let Some(b) = &backup {
+            if b.needs_attention(Utc::now()) {
+                eprintln!(
+                    "[backup] needs attention: drive={:?} last={:?} schedule={:?} run={:?}",
+                    b.drive, b.last, b.schedule, b.run
+                );
+            }
+        }
+
         let img = render(
             &font_bold,
             &font_reg,
@@ -1379,6 +1824,7 @@ fn main() -> Result<()> {
             &nc_url,
             &info,
             &widget,
+            backup.as_ref(),
             &config,
         );
 
@@ -1419,5 +1865,111 @@ fn main() -> Result<()> {
         // Clamp to avoid sleeping 0 or negative after arithmetic edge cases
         let sleep_dur = sleep_dur.max(Duration::from_secs(1));
         thread::sleep(sleep_dur);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+    }
+
+    #[test]
+    fn archive_list_takes_newest_time() {
+        let list = "20261216_020001-nextcloud-aio,2026-12-16 02:00:01\n\
+                    20261217_221144-nextcloud-aio,2026-12-17 22:11:44\n\
+                    20261217_020003-nextcloud-aio,2026-12-17 02:00:03\n";
+        assert_eq!(parse_last_archive_time(list), Some(utc("2026-12-17 22:11:44")));
+        // Borg's default {time} format has a weekday prefix with a comma.
+        assert_eq!(
+            parse_last_archive_time("a-nextcloud-aio,Thu, 2026-12-17 22:11:44\n"),
+            Some(utc("2026-12-17 22:11:44"))
+        );
+        assert_eq!(parse_last_archive_time(""), None);
+        assert_eq!(parse_last_archive_time("garbage\n"), None);
+    }
+
+    #[test]
+    fn daily_backup_time_reads_first_line() {
+        assert_eq!(parse_daily_backup_time("02:00\n\n"), NaiveTime::from_hms_opt(2, 0, 0));
+        assert_eq!(
+            parse_daily_backup_time("04:30\nautomaticUpdatesAreNotEnabled\n"),
+            NaiveTime::from_hms_opt(4, 30, 0)
+        );
+        assert_eq!(parse_daily_backup_time(""), None);
+    }
+
+    #[test]
+    fn next_run_rolls_over_to_tomorrow() {
+        let at = NaiveTime::from_hms_opt(2, 0, 0).unwrap();
+        assert_eq!(next_daily_run(at, utc("2026-12-18 01:00:00")), utc("2026-12-18 02:00:00"));
+        assert_eq!(next_daily_run(at, utc("2026-12-18 02:00:00")), utc("2026-12-19 02:00:00"));
+        assert_eq!(next_daily_run(at, utc("2026-12-18 23:00:00")), utc("2026-12-19 02:00:00"));
+    }
+
+    #[test]
+    fn borg_run_states() {
+        assert_eq!(parse_borg_run(""), BorgRun::Idle);
+        assert_eq!(parse_borg_run("running\tUp 4 minutes\n"), BorgRun::Running);
+        assert_eq!(parse_borg_run("exited\tExited (0) 2 hours ago\n"), BorgRun::Idle);
+        assert_eq!(parse_borg_run("exited\tExited (1) 2 hours ago\n"), BorgRun::Failed(1));
+    }
+
+    #[test]
+    fn mountinfo_lookup() {
+        let info = "\
+39 34 0:47 / /run/credentials/x rw,nosuid shared:126 - tmpfs none ro,size=1024k\n\
+412 46 252:2 / /mnt/backup rw,relatime shared:918 - ext4 /dev/mapper/nc-backup rw\n\
+500 46 8:17 / /mnt/my\\040disk rw master:1 shared:2 - ext4 /dev/sdb1 ro,errors=remount-ro\n";
+        let m = find_mount(info, "/mnt/backup").unwrap();
+        assert_eq!(m.dev, "252:2");
+        assert!(!m.read_only);
+        // Superblock went read-only after an error, mount options still say rw.
+        let m = find_mount(info, "/mnt/my disk").unwrap();
+        assert_eq!(m.dev, "8:17");
+        assert!(m.read_only);
+        assert!(find_mount(info, "/mnt/back").is_none());
+        assert!(find_mount(info, "/mnt").is_none());
+    }
+
+    #[test]
+    fn container_name_validation() {
+        assert!(is_valid_container_name("nextcloud-aio-mastercontainer"));
+        assert!(!is_valid_container_name("--privileged"));
+        assert!(!is_valid_container_name(""));
+        assert!(!is_valid_container_name("a b"));
+    }
+
+    #[test]
+    fn attention_rules() {
+        let now = utc("2026-12-18 12:00:00");
+        let ok = BackupStatus {
+            drive: DriveState::Mounted,
+            free_bytes: Some(1),
+            last: LastBackup::At(utc("2026-12-18 02:00:00")),
+            schedule: Schedule::DailyUtc(NaiveTime::from_hms_opt(2, 0, 0).unwrap()),
+            run: BorgRun::Idle,
+            max_age: chrono::Duration::hours(26),
+        };
+        assert!(!ok.needs_attention(now));
+        assert!(BackupStatus { last: LastBackup::At(utc("2026-12-17 02:00:00")), ..ok }.needs_attention(now));
+        assert!(BackupStatus { drive: DriveState::NotMounted, ..ok }.needs_attention(now));
+        assert!(BackupStatus { drive: DriveState::FsErrors(2), ..ok }.needs_attention(now));
+        assert!(BackupStatus { schedule: Schedule::NotSet, ..ok }.needs_attention(now));
+        assert!(BackupStatus { run: BorgRun::Failed(2), ..ok }.needs_attention(now));
+        assert!(BackupStatus { last: LastBackup::Never, ..ok }.needs_attention(now));
+        // Not being able to ask AIO isn't itself a backup problem.
+        assert!(!BackupStatus { last: LastBackup::Unknown, schedule: Schedule::Unknown, ..ok }.needs_attention(now));
+    }
+
+    #[test]
+    fn age_format() {
+        assert_eq!(format_age(-5), "0M");
+        assert_eq!(format_age(45 * 60), "45M");
+        assert_eq!(format_age(5 * 3600 + 59 * 60), "5H");
+        assert_eq!(format_age(47 * 3600), "47H");
+        assert_eq!(format_age(3 * 86400), "3D");
     }
 }
