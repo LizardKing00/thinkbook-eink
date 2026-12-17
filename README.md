@@ -41,7 +41,8 @@ The display controller reports:
 - Ubuntu/Debian-based Linux (tested on Ubuntu 25.10)
 - Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
 - Build tools (`sudo apt install build-essential`)
-- Font for clock (`sudo apt install fonts-ubuntu` or `fonts-dejavu`)
+- Fonts for `eink-clock` and `eink-server` (`sudo apt install fonts-ubuntu` or `fonts-dejavu`)
+- Optional: Docker CLI access for `eink-server`'s `docker` widget, Nextcloud update checks and backup box (the service user must be in the `docker` group)
 
 ---
 
@@ -55,20 +56,30 @@ bash install.sh
 
 Then **log out and back in** for the udev group change to take effect. After that all commands work without sudo.
 
-To run `eink-server` automatically on boot, install it as a systemd service:
+`install.sh` doesn't create a config file. Everything works on defaults, but to change settings (see [Configuration](#configuration)), create one from the example. It's readable by the `plugdev` group, so the tools can load it without root:
+
+```bash
+sudo install -d /etc/thinkbook-eink
+sudo install -m 640 -o root -g plugdev server.toml.example /etc/thinkbook-eink/server.toml
+sudo nano /etc/thinkbook-eink/server.toml
+```
+
+To run `eink-server` automatically on boot, install it as a systemd service (run from the repo directory):
 
 ```bash
 # Copy and edit the service file (replace REPLACE_ME_WITH_YOUR_USERNAME)
-sudo cp eink-server.service /etc/systemd/system/
+sudo cp systemd/eink-server.service /etc/systemd/system/
 sudo nano /etc/systemd/system/eink-server.service
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now eink-server
 ```
 
-To update the binary while the service is running, stop it first — the OS will refuse to overwrite a running executable:
+To update `eink-server` after pulling changes, rebuild and stop the service before copying. The OS refuses to overwrite a running executable. Run this from the repo directory, because the `target/` path is relative:
 
 ```bash
+git pull
+cargo build --release
 sudo systemctl stop eink-server
 sudo cp target/release/eink-server /usr/local/bin/eink-server
 sudo systemctl start eink-server
@@ -117,7 +128,7 @@ eink-server
 
 Shows a full-screen “server dashboard” with:
 
-- **Header**: hostname label, current time and date
+- **Header**: `SYS://NEXTCLOUD-NODE` label, current time and date
 - **Status bar (row 1)**: Nextcloud online/offline state, NC version, latency, system uptime
 - **Status bar (row 2)**: Active Nextcloud users (last 5 min / 1 hour / 24 hours), update alerts
 - **Update alerts**: Warning when Nextcloud app updates or a core update are available (shown with ⚠ symbol)
@@ -125,7 +136,8 @@ Shows a full-screen “server dashboard” with:
 - **Backup box**: optional fifth box in the stats row for a Nextcloud AIO BorgBackup drive. It shows the age of the newest backup, whether the drive is mounted and healthy, free space and the next scheduled run. Only shown when `backup_mount` is set (see [Backup status](#backup-status))
 - **Graphs**: upload/download network history, on a shared scale
 - **Nextcloud detail panel**: PHP/database version, registered user count, file count, share breakdown, free space — pulled from the same serverinfo call used for active users, so it's free once you've already set up `nextcloud_token`
-- **Service widget panel**: optional, rotates every ~5 minutes through whichever services you enable in `enabled_widgets` (see [Configuration](#configuration)) — empty and invisible if you enable none
+- **Service widget panel**: optional, rotates every ~5 minutes through whichever services you enable in `enabled_widgets` (see [Configuration](#configuration)). If you enable none, the panel shows `NO WIDGETS ENABLED` and nothing runs
+- **Footer**: Nextcloud URL, config file path, project link
 
 The dashboard **updates once per minute**.
 
@@ -136,35 +148,39 @@ To minimise E‑ink ghosting while keeping updates reliable:
 
 This means you may see a brief flash once per minute, but the resulting image is much clearer and does not accumulate previous images (for example, after using `setbackside` to show a photo).
 
-Rough layout (simplified ASCII preview):
+Rough layout (simplified ASCII preview). The `// BACKUP` box only appears when `backup_mount` is set. Without it, RAM, DISK, CPU and TEMP share the row:
 
 ```
-+--------------------------------------------------------------------------------------+
-| SYS://NEXTCLOUD-NODE                                  10:32              04.03.2026  |
-|--------------------------------------------------------------------------------------|
-| [ NEXTCLOUD: ONLINE ]  NC VER: 31.0.0  LATENCY: 42MS          UPTIME: 2D 04H 13M   |
-| USERS: 1/3/5 (5M/1H/24H)  ⚠ 3 APP UPDATES PENDING     ⚠ CORE UPDATE PENDING       |
-|--------------------------------------------------------------------------------------|
-|  // RAM        |  // DISK       |  // CPU        |  // TEMP                          |
-|                |                |      23%       |        55°C                       |
-|                |                |   LOAD BAR     |        CPU TEMP                   |
-|--------------------------------------------------------------------------------------|
-| // UPLOAD                         // DOWNLOAD                                        |
-|  TX: 1.2 MB/S                     RX: 3.4 MB/S                                       |
-|  [ upload graph over time ]       [ download graph over time ]                       |
-|        SPEED                                SPEED                                    |
-|        TIME →                              TIME →                                    |
-|  TX MB/S (LAST 60 MIN)            RX MB/S (LAST 60 MIN)                              |
-|--------------------------------------------------------------------------------------|
-| // NEXTCLOUD             |  // SERVICES                              * DOCKER o... |
-|  PHP 8.3.1 / PGSQL 18.4  |                                                           |
-|  USERS: 3 REGISTERED     |             24 CONTAINERS RUNNING                        |
-|  FILES: 14.7K            |                  0 STOPPED                               |
-|  SHARES: 6/0/0           |                                                           |
-|  FREE SPACE: 132.6 GB    |        DOCKER (1/1) - NEXT: DOCKER IN 5M                 |
-|  NEXTCLOUD URL: nextcloud.example.com                                                |
-|  CFG: /etc/thinkbook-eink/server.toml                                                |
-+--------------------------------------------------------------------------------------+
++----------------------------------------------------------------------------------------+
+| SYS://NEXTCLOUD-NODE                                                             10:32 |
+|                                                                             04.03.2026 |
+|----------------------------------------------------------------------------------------|
+| [ NEXTCLOUD: ONLINE ]   NC VER: 33.0.5   LATENCY: 42MS               UPTIME: 2D 4H 13M |
+| USERS: 1/3/5 (5M/1H/24H)   ⚠ 3 APP UPDATES PENDING   ⚠ CORE UPDATE PENDING             |
+|----------------------------------------------------------------------------------------|
+| // RAM          | // DISK         | // CPU          | // TEMP         | // BACKUP      |
+|      8.8GB      |      83.4GB     |        2%       |       55°C      |     5H AGO     |
+|     / 14.8GB    |    / 230.7GB    |                 |     CPU TEMP    | DRIVE MOUNTED  |
+|                 |                 |                 |                 |   1.7TB FREE   |
+|     60% USED    |     36% USED    |       LOAD      |                 | NEXT RUN 03:00 |
+|----------------------------------------------------------------------------------------|
+| // UPLOAD                     TX: 1.2 MB/S | // DOWNLOAD                  RX: 3.4 MB/S |
+|  [ upload graph, shared scale ]            |  [ download graph, shared scale ]         |
+|                                    TIME -> |                                   TIME -> |
+|           TX MB/S (LAST 60 MIN)            |           RX MB/S (LAST 60 MIN)           |
+|----------------------------------------------------------------------------------------|
+| // NEXTCLOUD                         | // SERVICES                 * DOCKER  o FIREFLY |
+|  PHP 8.3.1 / PGSQL 18.4              |                                                 |
+|  USERS: 3 REGISTERED                 |              24 CONTAINERS RUNNING              |
+|  FILES: 14.7K                        |                                                 |
+|  SHARES: 6 USR / 0 GRP / 0 LINK      | 0 STOPPED                                       |
+|  FREE SPACE: 132.6GB                 |                                                 |
+|--------------------------------------|                                                 |
+| NEXTCLOUD URL: cloud.example.com     |        DOCKER (1/2) - NEXT: FIREFLY IN 5M       |
+| CFG: /etc/thinkbook-eink/server.toml |                                                 |
+|----------------------------------------------------------------------------------------|
+| THINKBOOK-EINK // GITHUB.COM/LIZARDKING00/THINKBOOK-EINK                   SYS:NOMINAL |
++----------------------------------------------------------------------------------------+
 ```
 
 ### Display info
@@ -187,14 +203,14 @@ Firmware:  v65538
 
 ## Display modes
 
-The driver exposes the following IT8951 refresh modes:
+The main IT8951 refresh modes (`thinkbook_eink::Mode`, re-exported from rust-it8951, which also has `GL16`, `GLR16`, `GLD16` and `DU4`):
 
 | Mode | Quality | Speed | Best for |
 |------|---------|-------|----------|
 | `GC16` | Full 16-level greyscale | Slow | Photos, detailed images |
 | `DU` | Black and white only | Fast | Text, clock updates |
-| `A2` | 2-bit | Very fast | Animations |
-| `Init` | Blank flash | — | Clearing between images |
+| `A2` | Black and white only | Fastest | Animations |
+| `INIT` | Blank flash | — | Clearing between images |
 
 `setbackside` uses `GC16` (best quality). `eink-clock` uses `DU` (fast, minimal flicker).  
 `eink-server` combines both: a GC16 clear frame to scrub ghosts (colour depends on theme), followed by DU for the actual dashboard frame.
@@ -203,12 +219,12 @@ The driver exposes the following IT8951 refresh modes:
 
 ## Configuration
 
-All tools read `/etc/thinkbook-eink/server.toml` at startup. All keys are optional — omitting them keeps the defaults.
+`eink-server`, `eink-clock` and `setbackside` read `/etc/thinkbook-eink/server.toml` at startup (`setbackside` only uses `flip`, `eink-clock` uses `flip` and `theme`; `eink-info` reads no config). All keys are optional — omitting them keeps the defaults. See [Installation](#installation) for creating the file.
 
-Credentials (Nextcloud/CouchDB user/password/token) can also go in
-`/etc/thinkbook-eink/secrets.env` instead — see [Secrets](#secrets) below.
-That's the recommended place for them; server.toml is readable by the
-`plugdev` group, secrets.env is root-only.
+Credentials (Nextcloud, CouchDB, Firefly and Gramps logins and tokens) can
+also go in `/etc/thinkbook-eink/secrets.env` instead — see
+[Secrets](#secrets) below. That's the recommended place for them;
+server.toml is readable by the `plugdev` group, secrets.env is root-only.
 
 ```toml
 # Rotate the display 180 degrees.
@@ -321,8 +337,8 @@ above `get_gramps_status` in `src/bin/eink-server.rs` if it needs fixing.
 
 ### Secrets
 
-Credentials are better kept out of `server.toml` (world-readable by the
-`plugdev` group) and instead placed in `/etc/thinkbook-eink/secrets.env`
+Credentials are better kept out of `server.toml` (readable by everyone in
+the `plugdev` group) and instead placed in `/etc/thinkbook-eink/secrets.env`
 (root-only), which the systemd unit loads via `EnvironmentFile=` before
 starting `eink-server`:
 
@@ -346,10 +362,11 @@ GRAMPS_USER=admin
 GRAMPS_PASSWORD=...
 ```
 
-Anything set in `server.toml`'s `nextcloud_user`/`nextcloud_password`/
-`nextcloud_token`/`couchdb_user`/`couchdb_password` still works and takes
-priority if both are set — this is only additive, so an existing setup
-with credentials already in `server.toml` isn't broken by upgrading.
+The matching `server.toml` keys (`nextcloud_user`, `nextcloud_password`,
+`nextcloud_token`, `couchdb_user`, `couchdb_password`, `firefly_token`,
+`gramps_user`, `gramps_password`) still work and take priority if both are
+set — this is only additive, so an existing setup with credentials already
+in `server.toml` isn't broken by upgrading.
 
 The `secrets.env` file is entirely optional: if it doesn't exist, systemd
 just starts the service without it (note the leading `-` on
@@ -410,10 +427,12 @@ To follow the logs and confirm the new settings were picked up:
 journalctl -u eink-server -f
 ```
 
-The startup line will show the active theme and flip state, for example:
+The startup lines show the active theme and flip state, and the backup
+monitor's settings if `backup_mount` is set, for example:
 
 ```
 Config: theme=light, flip=true
+Backup monitor: mount=/mnt/backup aio_container=nextcloud-aio-mastercontainer
 ```
 
 If `server.toml` has a syntax error (including a duplicate key — TOML
@@ -498,6 +517,6 @@ MIT — see [LICENSE](LICENSE)
 - ITE IT8951 USB Programming Guide (public documentation)
 - Discovered and adapted for the ThinkBook Plus Gen 1 by [LizardKing00](https://github.com/LizardKing00)
 
-## Aditional Advice 
+## Additional advice
 
 [This great 3D-printable wall mount works well with Thinkbooks and allows an unobstructed view of the e-ink display.](https://www.printables.com/model/1559980-laptop-wall-mount)
