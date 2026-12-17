@@ -11,6 +11,8 @@ EnvironmentFile=-/etc/thinkbook-eink/secrets.env
 ExecStart=/usr/local/bin/eink-server
 Restart=always
 RestartSec=10
+# Must be in plugdev (panel access). The "docker" widget, nextcloud_container
+# and the backup box also need this user to be in the docker group.
 User=REPLACE_ME_WITH_YOUR_USERNAME
 Group=plugdev
 

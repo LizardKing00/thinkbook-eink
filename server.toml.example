@@ -1,7 +1,13 @@
 # thinkbook-eink configuration
-# Place this file at /etc/thinkbook-eink/server.toml
+# Place this file at /etc/thinkbook-eink/server.toml, readable by plugdev:
 #
-# Credentials (nextcloud_user/password/token, couchdb_user/password) are
+#   sudo install -d /etc/thinkbook-eink
+#   sudo install -m 640 -o root -g plugdev server.toml.example /etc/thinkbook-eink/server.toml
+#
+# Read by eink-server, eink-clock (flip, theme) and setbackside (flip).
+#
+# Credentials (nextcloud_user/password/token, couchdb_user/password,
+# firefly_token, gramps_user/password) are
 # better placed in /etc/thinkbook-eink/secrets.env instead — see
 # secrets.env.example. This file is readable by the plugdev group; that one
 # is root-only. Anything set here still works (and wins if set in both
